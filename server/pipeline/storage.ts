@@ -11,7 +11,8 @@ import type {
   VideoFormat,
   VideoRun,
 } from '../../shared/types';
-import { getNextFormat } from './dedup';
+import { selectAdaptiveFormat } from '../optimizer/selfOptimizeLogic';
+import { readSelfOptimizationState } from '../optimizer/selfOptimizeStore';
 
 export const DATA_DIR = path.resolve(process.cwd(), 'data');
 export const OUTPUT_DIR = path.join(DATA_DIR, 'output');
@@ -141,11 +142,15 @@ export async function clearLogs(): Promise<void> {
 }
 
 export async function getFullStatePayload(): Promise<PipelineStatePayload> {
-  const [state, logs] = await Promise.all([readState(), readLogs()]);
+  const [state, logs, optState] = await Promise.all([
+    readState(),
+    readLogs(),
+    readSelfOptimizationState(),
+  ]);
   const recentFormats: VideoFormat[] = state.runs.map((r) => r.format);
   return {
     ...state,
-    nextRotatedFormat: getNextFormat(recentFormats),
+    nextRotatedFormat: selectAdaptiveFormat(recentFormats, optState.genome.formatWeights),
     logs,
   };
 }

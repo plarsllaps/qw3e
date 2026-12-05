@@ -2,6 +2,7 @@ import {
   BarChart3,
   CalendarClock,
   CheckCircle2,
+  Cpu,
   Film,
   FolderOpen,
   Layers,
@@ -12,6 +13,7 @@ import {
 export type StudioTab =
   | 'studio'
   | 'dashboard'
+  | 'optimize'
   | 'topics'
   | 'schedule'
   | 'youtube'
@@ -28,6 +30,7 @@ interface SidebarProps {
   workerActive: boolean;
   youtubeConnected: boolean;
   trackedVideoCount: number;
+  optimizerRevision: number;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -35,6 +38,7 @@ interface SidebarProps {
 const NAV_ITEMS: { id: StudioTab; label: string; icon: typeof Film }[] = [
   { id: 'studio', label: 'Pipeline Studio', icon: Film },
   { id: 'dashboard', label: 'Analytics Dashboard', icon: BarChart3 },
+  { id: 'optimize', label: 'Self-Optimization', icon: Cpu },
   { id: 'topics', label: 'Topic Pool', icon: Layers },
   { id: 'schedule', label: 'Schedule & Worker', icon: CalendarClock },
   { id: 'youtube', label: 'YouTube & Quota', icon: Youtube },
@@ -52,6 +56,7 @@ export function Sidebar({
   workerActive,
   youtubeConnected,
   trackedVideoCount,
+  optimizerRevision,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -93,6 +98,8 @@ export function Sidebar({
             let countText = '';
             if (item.id === 'dashboard' && trackedVideoCount > 0) {
               countText = String(trackedVideoCount);
+            } else if (item.id === 'optimize') {
+              countText = `Rev ${optimizerRevision}`;
             } else if (item.id === 'topics' && topicCount > 0) {
               countText = `${freshTopicCount}/${topicCount}`;
             } else if (item.id === 'schedule') {

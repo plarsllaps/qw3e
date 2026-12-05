@@ -65,8 +65,9 @@ export function YouTubeView({
   const [abStrategy, setAbStrategy] = useState(settings.abTitleStrategy);
   const [uploadLandscape, setUploadLandscape] = useState(settings.uploadLandscape);
   const [uploadShorts, setUploadShorts] = useState(settings.uploadShorts);
+  const [dailyUploadLimit, setDailyUploadLimit] = useState(settings.dailyUploadLimit ?? 100);
   const [dailyLimit, setDailyLimit] = useState(settings.dailyQuotaLimit);
-  const [safetyReserve, setSafetyReserve] = useState(settings.safetyReserveUnits);
+  const safetyReserve = settings.safetyReserveUnits;
   const [maxRetries, setMaxRetries] = useState(settings.maxUploadRetries);
   const [savingSettings, setSavingSettings] = useState(false);
   const [savedSettings, setSavedSettings] = useState(false);
@@ -83,6 +84,7 @@ export function YouTubeView({
   const effectiveRunId =
     renderedRuns.some((r) => r.id === selectedRunId) ? selectedRunId : (renderedRuns[0]?.id ?? '');
 
+  const uploadPct = Math.min(100, Math.round((quota.uploadsUsedToday / Math.max(1, quota.uploadLimit)) * 100));
   const quotaPct = Math.min(100, Math.round((quota.usedUnits / Math.max(1, quota.dailyLimit)) * 100));
 
   const copyText = async (key: string, text: string) => {
@@ -147,6 +149,7 @@ export function YouTubeView({
         abTitleStrategy: abStrategy,
         uploadLandscape,
         uploadShorts,
+        dailyUploadLimit,
         dailyQuotaLimit: dailyLimit,
         safetyReserveUnits: safetyReserve,
         maxUploadRetries: maxRetries,
@@ -458,7 +461,7 @@ export function YouTubeView({
                 Daily YouTube API Quota
               </h2>
               <p className="text-xs text-slate-400 mt-0.5">
-                Tracked in Pacific Time ({quota.datePt}). Each video upload consumes 1,600 units.
+                Tracked in Pacific Time ({quota.datePt}). Free tier: 100 dedicated <code className="font-mono">videos.insert</code> calls/day + 10,000 general units.
               </p>
             </div>
             <button
@@ -473,15 +476,32 @@ export function YouTubeView({
 
           <div className="space-y-2">
             <div className="flex items-baseline justify-between text-xs">
-              <span className="text-slate-400">Units Consumed Today</span>
+              <span className="text-slate-400">Dedicated Uploads Used (videos.insert)</span>
               <span className="font-mono text-sm font-semibold text-slate-100 tabular-nums">
-                {quota.usedUnits.toLocaleString()} / {quota.dailyLimit.toLocaleString()}
+                {quota.uploadsUsedToday.toLocaleString()} / {quota.uploadLimit.toLocaleString()}
               </span>
             </div>
             <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-800">
               <div
                 className={`h-full transition-all ${
-                  quotaPct >= 85 ? 'bg-amber-500' : 'bg-blue-500'
+                  uploadPct >= 85 ? 'bg-amber-500' : 'bg-blue-500'
+                }`}
+                style={{ width: `${uploadPct}%` }}
+              />
+            </div>
+          </div>
+
+          <div className="space-y-2">
+            <div className="flex items-baseline justify-between text-xs">
+              <span className="text-slate-400">General API Pool (Read &amp; Analytics)</span>
+              <span className="font-mono text-sm font-semibold text-slate-100 tabular-nums">
+                {quota.usedUnits.toLocaleString()} / {quota.dailyLimit.toLocaleString()}
+              </span>
+            </div>
+            <div className="h-2 w-full overflow-hidden rounded-full bg-slate-800">
+              <div
+                className={`h-full transition-all ${
+                  quotaPct >= 85 ? 'bg-amber-500' : 'bg-emerald-500'
                 }`}
                 style={{ width: `${quotaPct}%` }}
               />
@@ -495,13 +515,13 @@ export function YouTubeView({
                 {quota.uploadsRemainingToday}
               </div>
               <div className="text-slate-500 font-mono tabular-nums">
-                {quota.uploadBudgetRemaining.toLocaleString()} upload units free
+                1 call/video · $0 free tier
               </div>
             </div>
             <div className="rounded-lg border border-slate-800 bg-[#0B0F17] p-3 space-y-1">
-              <div className="text-slate-400">Safety Reserve</div>
+              <div className="text-slate-400">General Units Free</div>
               <div className="font-mono text-xl font-bold text-slate-50 tabular-nums">
-                {quota.safetyReserve}
+                {quota.remainingUnits.toLocaleString()}
               </div>
               <div className="text-slate-500 font-mono tabular-nums">
                 Reset {quota.nextResetUtc.slice(11, 16)} UTC
@@ -619,32 +639,32 @@ export function YouTubeView({
 
           <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
             <div className="space-y-1.5">
-              <label htmlFor="yt-quota-limit" className="block text-xs font-medium text-slate-400">
-                Daily Quota Cap
+              <label htmlFor="yt-upload-limit" className="block text-xs font-medium text-slate-400">
+                Daily Upload Cap (calls)
               </label>
               <input
-                id="yt-quota-limit"
+                id="yt-upload-limit"
                 type="number"
-                min={1600}
-                max={1000000}
-                step={100}
-                value={dailyLimit}
-                onChange={(e) => setDailyLimit(Number(e.target.value))}
+                min={1}
+                max={10000}
+                step={1}
+                value={dailyUploadLimit}
+                onChange={(e) => setDailyUploadLimit(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
               />
             </div>
             <div className="space-y-1.5">
-              <label htmlFor="yt-reserve" className="block text-xs font-medium text-slate-400">
-                Metadata Reserve Units
+              <label htmlFor="yt-quota-limit" className="block text-xs font-medium text-slate-400">
+                General Pool Cap (units)
               </label>
               <input
-                id="yt-reserve"
+                id="yt-quota-limit"
                 type="number"
-                min={0}
-                max={5000}
-                step={50}
-                value={safetyReserve}
-                onChange={(e) => setSafetyReserve(Number(e.target.value))}
+                min={100}
+                max={1000000}
+                step={100}
+                value={dailyLimit}
+                onChange={(e) => setDailyLimit(Number(e.target.value))}
                 className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-3 py-2 font-mono text-sm text-slate-100 focus:border-blue-500 focus:outline-none"
               />
             </div>
@@ -732,9 +752,9 @@ export function YouTubeView({
                     onChange={(e) => setFormatSelection(e.target.value as 'both' | 'landscape' | 'shorts')}
                     className="w-full rounded-lg border border-slate-700 bg-[#0B0F17] px-2.5 py-2 text-xs text-slate-100 focus:border-blue-500 focus:outline-none"
                   >
-                    <option value="both">Both (3,200 quota)</option>
-                    <option value="landscape">16:9 Only (1,600)</option>
-                    <option value="shorts">9:16 Shorts (1,600)</option>
+                    <option value="both">Both (2 upload calls)</option>
+                    <option value="landscape">16:9 Only (1 call)</option>
+                    <option value="shorts">9:16 Shorts (1 call)</option>
                   </select>
                 </div>
 
@@ -852,7 +872,7 @@ export function YouTubeView({
                       {item.attempt}/{item.maxRetries + 1}
                     </td>
                     <td className="py-3 px-3 font-mono text-xs text-slate-300 tabular-nums whitespace-nowrap">
-                      {item.quotaCost.toLocaleString()}
+                      {item.quotaCost} {item.quotaCost === 1 ? 'call' : 'units'}
                     </td>
                     <td className="py-3 pl-3 text-right whitespace-nowrap">
                       {item.youtubeUrl ? (

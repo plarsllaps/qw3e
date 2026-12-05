@@ -11,7 +11,7 @@
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "test": "tsx --test server/pipeline/*.test.ts server/scheduler/*.test.ts server/youtube/*.test.ts server/analytics/*.test.ts"
+    "test": "tsx --test server/pipeline/*.test.ts server/scheduler/*.test.ts server/youtube/*.test.ts server/analytics/*.test.ts server/optimizer/*.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

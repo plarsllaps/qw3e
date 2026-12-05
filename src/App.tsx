@@ -7,6 +7,8 @@ import type {
   PipelineStatePayload,
   ScheduleConfig,
   ScheduleStatePayload,
+  SelfOptimizationStatePayload,
+  SelfOptimizeGuardrails,
   TopicItem,
   TtsProvider,
   VideoFormat,
@@ -21,6 +23,7 @@ import type {
 import { Sidebar, type StudioTab } from './components/Sidebar';
 import { PipelineStudio } from './components/PipelineStudio';
 import { DashboardView } from './components/DashboardView';
+import { SelfOptimizeView } from './components/SelfOptimizeView';
 import { TopicPoolView } from './components/TopicPoolView';
 import { SchedulerView } from './components/SchedulerView';
 import { YouTubeView } from './components/YouTubeView';
@@ -30,6 +33,7 @@ import { SourcesLogsView } from './components/SourcesLogsView';
 const TAB_LABELS: Record<StudioTab, { phase: string; title: string }> = {
   studio: { phase: 'Phase 1', title: 'Pipeline Studio' },
   dashboard: { phase: 'Phase 4', title: 'Performance & A/B Insights' },
+  optimize: { phase: 'Autonomous', title: 'Self-Optimization Engine' },
   topics: { phase: 'Phase 1', title: 'Topic Pool & 7-Day Cooldowns' },
   schedule: { phase: 'Phase 2', title: 'Schedule & Background Worker' },
   youtube: { phase: 'Phase 3', title: 'YouTube OAuth & Upload Quota' },
@@ -42,6 +46,7 @@ export default function App() {
   const [schedule, setSchedule] = useState<ScheduleStatePayload | null>(null);
   const [youtube, setYoutube] = useState<YouTubeStatePayload | null>(null);
   const [analytics, setAnalytics] = useState<AnalyticsDashboardPayload | null>(null);
+  const [optimizer, setOptimizer] = useState<SelfOptimizationStatePayload | null>(null);
   // Session-only YouTube bearer token lives strictly in React memory (never localStorage/sessionStorage)
   const [ytSessionToken, setYtSessionToken] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
@@ -99,11 +104,12 @@ export default function App() {
 
   const refreshAll = useCallback(async () => {
     const originParam = encodeURIComponent(window.location.origin);
-    const [stateRes, schedRes, ytRes, anRes] = await Promise.all([
+    const [stateRes, schedRes, ytRes, anRes, optRes] = await Promise.all([
       fetch('/api/state'),
       fetch('/api/schedule'),
       fetch(`/api/youtube/status?origin=${originParam}`, { headers: authHeaders() }),
       fetch('/api/analytics'),
+      fetch('/api/optimizer'),
     ]);
     if (stateRes.ok) {
       applyStatePayload((await stateRes.json()) as PipelineStatePayload);
@@ -117,6 +123,9 @@ export default function App() {
     if (anRes.ok) {
       setAnalytics((await anRes.json()) as AnalyticsDashboardPayload);
     }
+    if (optRes.ok) {
+      setOptimizer((await optRes.json()) as SelfOptimizationStatePayload);
+    }
   }, [applyStatePayload, authHeaders]);
 
   useEffect(() => {
@@ -124,11 +133,12 @@ export default function App() {
     (async () => {
       try {
         const originParam = encodeURIComponent(window.location.origin);
-        const [stateRes, schedRes, ytRes, anRes] = await Promise.all([
+        const [stateRes, schedRes, ytRes, anRes, optRes] = await Promise.all([
           fetch('/api/state'),
           fetch('/api/schedule'),
           fetch(`/api/youtube/status?origin=${originParam}`),
           fetch('/api/analytics'),
+          fetch('/api/optimizer'),
         ]);
         if (!stateRes.ok) throw new Error(`Failed to load pipeline state (${stateRes.status})`);
         const payload = (await stateRes.json()) as PipelineStatePayload;
@@ -137,11 +147,15 @@ export default function App() {
           : null;
         const ytPayload = ytRes.ok ? ((await ytRes.json()) as YouTubeStatePayload) : null;
         const anPayload = anRes.ok ? ((await anRes.json()) as AnalyticsDashboardPayload) : null;
+        const optPayload = optRes.ok
+          ? ((await optRes.json()) as SelfOptimizationStatePayload)
+          : null;
         if (active) {
           applyStatePayload(payload, true);
           if (schedPayload) setSchedule(schedPayload);
           if (ytPayload) setYoutube(ytPayload);
           if (anPayload) setAnalytics(anPayload);
+          if (optPayload) setOptimizer(optPayload);
         }
       } catch (err) {
         if (active) {
@@ -495,6 +509,66 @@ export default function App() {
     setAnalytics(data.analytics as AnalyticsDashboardPayload);
   };
 
+  const applyOptimizerOutcome = (data: {
+    optimizer: SelfOptimizationStatePayload;
+    state?: PipelineStatePayload;
+    schedule?: ScheduleStatePayload;
+    youtube?: YouTubeStatePayload;
+  }) => {
+    setOptimizer(data.optimizer);
+    if (data.state) {
+      applyStatePayload(data.state);
+      setSelectedFormat(data.state.nextRotatedFormat);
+      setTtsVoice(data.state.config.defaultTtsVoice);
+    }
+    if (data.schedule) setSchedule(data.schedule);
+    if (data.youtube) setYoutube(data.youtube);
+  };
+
+  const handleRunOptimization = async (goalFocus?: string) => {
+    const res = await fetch('/api/optimizer/run', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...authHeaders() },
+      body: JSON.stringify({ goalFocus }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Self-optimization run failed');
+    applyOptimizerOutcome(data);
+    return { changed: Boolean(data.changed), message: String(data.message || '') };
+  };
+
+  const handleSaveGuardrails = async (next: Partial<SelfOptimizeGuardrails>) => {
+    const res = await fetch('/api/optimizer/guardrails', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(next),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to save safeguards');
+    setOptimizer(data as SelfOptimizationStatePayload);
+  };
+
+  const handleRollbackRevision = async (revisionId: string) => {
+    const res = await fetch(`/api/optimizer/rollback/${encodeURIComponent(revisionId)}`, {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to roll back revision');
+    applyOptimizerOutcome(data);
+  };
+
+  const handleResetBaseline = async () => {
+    const res = await fetch('/api/optimizer/reset', {
+      method: 'POST',
+      headers: authHeaders(),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.error || 'Failed to reset strategy baseline');
+    applyOptimizerOutcome(data);
+    return { changed: Boolean(data.changed), message: String(data.message || '') };
+  };
+
   const topics = state?.topics ?? [];
   const selectedTopic: TopicItem | null =
     topics.find((t) => t.id === selectedTopicId) ?? null;
@@ -517,6 +591,7 @@ export default function App() {
         workerActive={schedule?.config.enabled ?? true}
         youtubeConnected={youtube?.auth.connected ?? false}
         trackedVideoCount={analytics?.summary.totalVideos ?? 0}
+        optimizerRevision={optimizer?.activeRevisionNumber ?? 0}
         mobileOpen={mobileNavOpen}
         onCloseMobile={() => setMobileNavOpen(false)}
       />
@@ -533,8 +608,8 @@ export default function App() {
               <Menu className="h-4 w-4" aria-hidden="true" />
             </button>
             <div className="text-sm text-slate-400 truncate">
-              <span>{activeCrumb.phase}</span>
-              <span className="mx-2 text-slate-600">/</span>
+              <span className="hidden sm:inline">{activeCrumb.phase}</span>
+              <span className="hidden sm:inline mx-2 text-slate-600">/</span>
               <span className="font-medium text-slate-100">{activeCrumb.title}</span>
             </div>
           </div>
@@ -599,6 +674,16 @@ export default function App() {
                   onApplyWindows={handleApplySuggestedWindows}
                   onApplyAbStrategy={handleApplyAbStrategy}
                   onNavigateToTab={setActiveTab}
+                />
+              )}
+
+              {activeTab === 'optimize' && optimizer && (
+                <SelfOptimizeView
+                  optimizer={optimizer}
+                  onRunOptimization={handleRunOptimization}
+                  onSaveGuardrails={handleSaveGuardrails}
+                  onRollbackRevision={handleRollbackRevision}
+                  onResetBaseline={handleResetBaseline}
                 />
               )}
 

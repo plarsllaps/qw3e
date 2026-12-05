@@ -66,12 +66,14 @@ export async function writeYouTubeSettings(settings: YouTubeSettings): Promise<v
 export async function readQuotaLedger(): Promise<PersistedQuotaLedger> {
   const fallback: PersistedQuotaLedger = {
     datePt: getPacificDateString(),
+    uploadsUsed: 0,
     usedUnits: 0,
     entries: [],
   };
   const loaded = await readJson<Partial<PersistedQuotaLedger>>(QUOTA_FILE, fallback);
   const normalized = normalizeQuotaLedger({
     datePt: typeof loaded.datePt === 'string' ? loaded.datePt : fallback.datePt,
+    uploadsUsed: typeof loaded.uploadsUsed === 'number' ? loaded.uploadsUsed : undefined,
     usedUnits: typeof loaded.usedUnits === 'number' ? loaded.usedUnits : 0,
     entries: Array.isArray(loaded.entries) ? loaded.entries : [],
   });

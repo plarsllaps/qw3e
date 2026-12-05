@@ -18,6 +18,7 @@ import {
   toAnalyticsWindowSamples,
 } from './analyticsLogic';
 import { readAnalyticsStore, writeAnalyticsStore } from './analyticsStore';
+import { recordCompletedRunAndMaybeOptimize } from '../optimizer/selfOptimizer';
 
 interface YouTubeVideoStatsItem {
   id: string;
@@ -324,6 +325,10 @@ export async function syncYouTubeAnalytics(
     'youtube',
     `Synced YouTube Analytics for ${records.length} published video(s)`
   );
+
+  if (records.length >= 2) {
+    void recordCompletedRunAndMaybeOptimize('auto_analytics');
+  }
 
   return buildAnalyticsDashboardPayload({
     videos: records,

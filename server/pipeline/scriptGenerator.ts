@@ -1,5 +1,6 @@
 import { GoogleGenAI, Type } from '@google/genai';
-import type { GeneratedScript, TopicItem, VideoFormat } from '../../shared/types';
+import type { GeneratedScript, StrategyGenome, TopicItem, VideoFormat } from '../../shared/types';
+import { DEFAULT_STRATEGY_GENOME } from '../optimizer/selfOptimizeLogic';
 import { logEvent } from './storage';
 
 const ai = new GoogleGenAI({
@@ -13,11 +14,11 @@ const ai = new GoogleGenAI({
 
 const FORMAT_INSTRUCTIONS: Record<VideoFormat, string> = {
   news_roundup:
-    'Format: "News Roundup" — energetic 45–55 second developer news brief summarizing the headline, key technical shift, and why engineers care today.',
+    'Format: "News Roundup" — energetic developer news brief summarizing the headline, key technical shift, and why engineers care today.',
   whats_new_in:
-    'Format: "What\'s New in X" — focused 45–55 second release breakdown highlighting the standout new API/feature with a crisp before-and-after or usage code snippet.',
+    'Format: "What\'s New in X" — focused release breakdown highlighting the standout new API/feature with a crisp before-and-after or usage code snippet.',
   quick_tip:
-    'Format: "Quick Tip" — practical 40–50 second developer tip derived from this topic with an immediately usable code snippet and gotcha to avoid.',
+    'Format: "Quick Tip" — practical developer tip derived from this topic with an immediately usable code snippet and gotcha to avoid.',
 };
 
 const SCRIPT_MODELS = ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'] as const;
@@ -71,7 +72,8 @@ async function generateWithModelFallback(
 export async function generateVideoScript(
   topic: TopicItem,
   format: VideoFormat,
-  relatedTopics: TopicItem[] = []
+  relatedTopics: TopicItem[] = [],
+  genome: StrategyGenome = DEFAULT_STRATEGY_GENOME
 ): Promise<GeneratedScript> {
   if (!process.env.GEMINI_API_KEY) {
     throw new Error('GEMINI_API_KEY is not configured in the server environment.');
@@ -85,7 +87,12 @@ export async function generateVideoScript(
           .join('\n')}`
       : '';
 
-  const prompt = `Create a tight, engaging programming short-video script (must be 105–135 spoken words total so the final video stays strictly under 58 seconds for YouTube Shorts compatibility).
+  const wordMin = genome.targetWordCountMin;
+  const wordMax = genome.targetWordCountMax;
+  const segCount = Math.max(2, Math.min(4, genome.segmentCount));
+  const targetDuration = genome.shortsTargetDurationSec;
+
+  const prompt = `Create a tight, engaging programming short-video script (must be ${wordMin}–${wordMax} spoken words total so the final video stays strictly under ${targetDuration} seconds for YouTube Shorts compatibility).
 
 Primary Topic:
 Title: ${topic.title}
@@ -96,10 +103,12 @@ ${secondaryContext}
 
 ${FORMAT_INSTRUCTIONS[format]}
 
-Requirements:
-1. Hook: 1 punchy sentence (<= 12 words) that stops a developer scrolling.
-2. Segments: 3 concise segments. Each segment MUST include a clean, accurate, short codeSnippet (4–8 lines, <= 52 chars per line) relevant to the topic, plus codeLanguage, highlightLine (1-indexed line number), visualCue (e.g. "terminal benchmark", "API diff"), and 20–35 words of spoken narration.
-3. Title & Title Variant B: Two distinct, honest, high-CTR developer titles (<= 65 characters each, no clickbait lies) for A/B testing.
+Self-Tuned Strategy Directives:
+1. Hook: ${genome.hookStyleDirective}
+2. Segments: ${segCount} concise segments. Each segment MUST include a clean, accurate, short codeSnippet (4–8 lines, <= 52 chars per line) relevant to the topic, plus codeLanguage, highlightLine (1-indexed line number), visualCue (e.g. "terminal benchmark", "API diff"), and 20–35 words of spoken narration.
+3. Title & Title Variant B (<= 65 characters each, honest technical framing):
+   - Primary Title (Variant A): ${genome.titleStyleA}
+   - Alternative Title (Variant B): ${genome.titleStyleB}
 4. fullNarration: The exact cohesive spoken script combining hook + all segment narrations + outro, written cleanly for text-to-speech (no markdown symbols, no URLs read aloud, natural punctuation).`;
 
   await logEvent('info', 'script', `Generating ${format} script with Gemini for "${topic.title}"`);
@@ -158,9 +167,10 @@ Requirements:
   };
 
   try {
+    const systemInstruction = `You are a senior software engineer and technical video producer writing concise, accurate scripts for short programming videos and YouTube Shorts. Never invent fake benchmarks or hallucinate APIs not grounded in the topic. ${genome.systemInstructionAddendum}`;
     const response = await generateWithModelFallback(
       prompt,
-      'You are a senior software engineer and technical video producer writing concise, accurate scripts for 45-55 second programming videos and YouTube Shorts. Never invent fake benchmarks or hallucinate APIs not grounded in the topic.',
+      systemInstruction,
       responseSchema
     );
 

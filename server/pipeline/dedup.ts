@@ -1,4 +1,5 @@
-import type { CoveredTopicRecord, TopicItem, VideoFormat } from '../../shared/types';
+import type { CoveredTopicRecord, StrategyGenome, TopicItem, VideoFormat } from '../../shared/types';
+import { computeAdjustedTopicScore } from '../optimizer/selfOptimizeLogic';
 
 export const COOLDOWN_DAYS = 7;
 export const COOLDOWN_MS = COOLDOWN_DAYS * 24 * 60 * 60 * 1000;
@@ -144,7 +145,8 @@ export function getNextFormat(recentFormats: VideoFormat[]): VideoFormat {
 export function annotateAndRankTopics(
   items: Omit<TopicItem, 'onCooldown' | 'cooldownReason' | 'cooldownUntil'>[],
   history: CoveredTopicRecord[],
-  nowMs: number = Date.now()
+  nowMs: number = Date.now(),
+  genome?: StrategyGenome
 ): TopicItem[] {
   const seenUrls = new Set<string>();
   const uniqueItems: Omit<TopicItem, 'onCooldown' | 'cooldownReason' | 'cooldownUntil'>[] = [];
@@ -170,13 +172,15 @@ export function annotateAndRankTopics(
     };
   });
 
-  // Sort fresh topics first, then by score descending, then newest
+  // Sort fresh topics first, then by strategy-weighted score descending, then newest
   return annotated.sort((a, b) => {
     if (a.onCooldown !== b.onCooldown) {
       return a.onCooldown ? 1 : -1;
     }
-    if (b.score !== a.score) {
-      return b.score - a.score;
+    const scoreA = computeAdjustedTopicScore(a, genome);
+    const scoreB = computeAdjustedTopicScore(b, genome);
+    if (scoreB !== scoreA) {
+      return scoreB - scoreA;
     }
     return Date.parse(b.publishedAt) - Date.parse(a.publishedAt);
   });

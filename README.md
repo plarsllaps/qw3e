@@ -18,7 +18,7 @@ A Node 22 (TypeScript) application that ingests programming news from free sourc
 - **Phase 3 (YouTube OAuth, Quota Guard & Upload Retries — Complete)**:
   - **Dual OAuth Modes**: Connect via **Persistent AES-256-GCM Encrypted Refresh Tokens** (`data/youtube-token.enc.json`) for unattended background uploads, or **Session-Only Memory Auth** (cleared on logout/reload/restart).
   - **Dual-Format Resumable Upload**: Streams `16:9` landscape and `9:16` `#Shorts` MP4 files directly to YouTube Data API v3 (`youtube.upload`), alternating Title Variant A/B for A/B analytics testing.
-  - **Pacific Time Quota Ledger & Retry Queue**: Tracks daily `10,000` units/day resets at midnight `America/Los_Angeles`, reserves metadata buffer units, blocks `1,600`-unit uploads when near the cap, and retries failed uploads with exponential backoff.
+  - **Pacific Time Quota Ledger & Retry Queue**: Tracks both the dedicated `100` calls/day `videos.insert` upload allocation and the `10,000` units/day general API pool (resetting at midnight `America/Los_Angeles`), reserves metadata units, and retries failed uploads with exponential backoff.
 - **Phase 4 (Performance & A/B Insights Dashboard — Complete)**:
   - **Per-Video Analytics**: Syncs views, watch time (`estimatedMinutesWatched`), CTR, and audience retention (`averageViewPercentage`) from YouTube Data & Analytics APIs.
   - **Optimization Insights**: Compares Title A vs Title B performance, format retention (`News Roundup` vs `What's New in X` vs `Quick Tip`), and feeds real engagement samples back into the Phase 2 posting-window optimizer.

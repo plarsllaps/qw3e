@@ -1,4 +1,5 @@
-import type { GeneratedScript, ScriptSegment, VideoFormat } from '../../shared/types';
+import type { GeneratedScript, ScriptSegment, VideoFormat, VisualThemeId } from '../../shared/types';
+import { VISUAL_THEME_PALETTES } from '../optimizer/selfOptimizeLogic';
 
 export interface TimedSlide {
   id: string;
@@ -75,11 +76,24 @@ function wrapLines(text: string, maxChars: number, maxLines: number): string[] {
   return lines;
 }
 
+export interface SilencePause {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  midSec: number;
+}
+
+export interface SpeechAnalysis {
+  durationSec: number;
+  speechIntervals: SpeechInterval[];
+  pauses: SilencePause[];
+}
+
 /**
- * Estimates spoken duration weight of a single word token, accounting for
- * syllable density, numeric/currency expansion, acronyms, and punctuation pauses.
+ * Splits vocalized speaking weight (syllables, numbers/currency, acronyms)
+ * from trailing punctuation pause weight so pauses are never double-counted inside active speech.
  */
-export function estimateWordWeight(rawWord: string): number {
+export function estimateSpokenWeight(rawWord: string): number {
   const clean = rawWord.trim();
   if (!clean) return 0;
 
@@ -104,19 +118,31 @@ export function estimateWordWeight(rawWord: string): number {
       weight += 0.65 + syllables * 0.55;
     }
   } else if (digitsOnly.length === 0) {
-    weight += 0.8;
-  }
-
-  // Punctuation pauses in natural speech
-  if (/[.!?]["')\]]*$/.test(clean)) {
-    weight += 1.45;
-  } else if (/[;:]["')\]]*$/.test(clean)) {
-    weight += 0.95;
-  } else if (/[,—–-]["')\]]*$/.test(clean)) {
-    weight += 0.55;
+    weight += 0.7;
   }
 
   return Math.max(0.6, weight);
+}
+
+export function estimateTrailingPauseWeight(rawWord: string): number {
+  const clean = rawWord.trim();
+  if (/[.!?]["')\]]*$/.test(clean)) return 1.45;
+  if (/[;:]["')\]]*$/.test(clean)) return 0.95;
+  if (/[,—–-]["')\]]*$/.test(clean)) return 0.55;
+  return 0;
+}
+
+/**
+ * Estimates total spoken + pause weight of a single word token.
+ */
+export function estimateWordWeight(rawWord: string): number {
+  return estimateSpokenWeight(rawWord) + estimateTrailingPauseWeight(rawWord);
+}
+
+export function estimateTextSpokenWeight(text: string): number {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return 1;
+  return words.reduce((sum, w) => sum + estimateSpokenWeight(w), 0);
 }
 
 export function estimateTextWeight(text: string): number {
@@ -189,6 +215,131 @@ export function parseSpeechIntervalsFromSilenceDetect(
   return speech;
 }
 
+/**
+ * Extracts active speech intervals and breath pauses directly from an uncompressed 16-bit PCM WAV buffer
+ * using 25ms windowed RMS energy (resilient against single-sample breath clicks that trip ffmpeg silencedetect).
+ */
+export function analyzeWavPcmBuffer(wavBuffer: Buffer): SpeechAnalysis | null {
+  if (wavBuffer.length < 44) return null;
+  if (wavBuffer.toString('ascii', 0, 4) !== 'RIFF' || wavBuffer.toString('ascii', 8, 12) !== 'WAVE') {
+    return null;
+  }
+
+  let audioFormat = 1;
+  let numChannels = 1;
+  let sampleRate = 24000;
+  let bitsPerSample = 16;
+  let dataOffset = -1;
+  let dataSize = 0;
+
+  let offset = 12;
+  while (offset + 8 <= wavBuffer.length) {
+    const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+    const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+    if (chunkId === 'fmt ' && chunkSize >= 16 && offset + 8 + 16 <= wavBuffer.length) {
+      audioFormat = wavBuffer.readUInt16LE(offset + 8);
+      numChannels = wavBuffer.readUInt16LE(offset + 10);
+      sampleRate = wavBuffer.readUInt32LE(offset + 12);
+      bitsPerSample = wavBuffer.readUInt16LE(offset + 22);
+    } else if (chunkId === 'data') {
+      dataOffset = offset + 8;
+      dataSize = Math.min(chunkSize, wavBuffer.length - dataOffset);
+      break;
+    }
+    offset += 8 + chunkSize + (chunkSize % 2);
+  }
+
+  if (audioFormat !== 1 || bitsPerSample !== 16 || dataOffset < 0 || dataSize < 4 || sampleRate <= 0) {
+    return null;
+  }
+
+  const bytesPerFrame = 2 * Math.max(1, numChannels);
+  const totalFrames = Math.floor(dataSize / bytesPerFrame);
+  const durationSec = Number((totalFrames / sampleRate).toFixed(3));
+  const winFrames = Math.max(1, Math.round((sampleRate * 25) / 1000)); // 25ms RMS windows
+
+  const frames: { start: number; end: number; db: number }[] = [];
+  let peakDb = -96;
+
+  for (let frame = 0; frame < totalFrames; frame += winFrames) {
+    const endFrame = Math.min(totalFrames, frame + winFrames);
+    let sumSq = 0;
+    for (let f = frame; f < endFrame; f++) {
+      const sample = wavBuffer.readInt16LE(dataOffset + f * bytesPerFrame) / 32768;
+      sumSq += sample * sample;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, endFrame - frame));
+    const db = rms > 1e-6 ? 20 * Math.log10(rms) : -96;
+    if (db > peakDb) peakDb = db;
+    frames.push({
+      start: frame / sampleRate,
+      end: endFrame / sampleRate,
+      db,
+    });
+  }
+
+  const thresholdDb = Math.max(-44, Math.min(-31, peakDb - 26));
+  const rawSilent = frames.map((f) => f.db < thresholdDb);
+
+  // Bridge isolated 1-frame (<=25ms) breath spikes inside silence runs
+  for (let i = 1; i < rawSilent.length - 1; i++) {
+    if (!rawSilent[i] && rawSilent[i - 1] && rawSilent[i + 1]) {
+      rawSilent[i] = true;
+    }
+  }
+
+  const pauses: SilencePause[] = [];
+  let silStart: number | null = null;
+  for (let i = 0; i < frames.length; i++) {
+    if (rawSilent[i]) {
+      if (silStart === null) silStart = frames[i].start;
+    } else if (silStart !== null) {
+      const silEnd = frames[i].start;
+      const dur = silEnd - silStart;
+      if (dur >= 0.10) {
+        pauses.push({
+          startSec: Number(silStart.toFixed(3)),
+          endSec: Number(silEnd.toFixed(3)),
+          durationSec: Number(dur.toFixed(3)),
+          midSec: Number(((silStart + silEnd) / 2).toFixed(3)),
+        });
+      }
+      silStart = null;
+    }
+  }
+  if (silStart !== null) {
+    const dur = durationSec - silStart;
+    if (dur >= 0.10) {
+      pauses.push({
+        startSec: Number(silStart.toFixed(3)),
+        endSec: Number(durationSec.toFixed(3)),
+        durationSec: Number(dur.toFixed(3)),
+        midSec: Number(((silStart + durationSec) / 2).toFixed(3)),
+      });
+    }
+  }
+
+  const speechIntervals: SpeechInterval[] = [];
+  let cursor = 0;
+  for (const p of pauses) {
+    if (p.startSec - cursor > 0.08) {
+      speechIntervals.push({
+        startSec: Number(cursor.toFixed(3)),
+        endSec: Number(p.startSec.toFixed(3)),
+      });
+    }
+    cursor = Math.max(cursor, p.endSec);
+  }
+  if (durationSec - cursor > 0.08) {
+    speechIntervals.push({
+      startSec: Number(cursor.toFixed(3)),
+      endSec: Number(durationSec.toFixed(3)),
+    });
+  }
+
+  return { durationSec, speechIntervals, pauses };
+}
+
 export function scaleSpeechIntervals(
   intervals: SpeechInterval[],
   tempoFactor: number,
@@ -200,14 +351,14 @@ export function scaleSpeechIntervals(
       startSec: Number(Math.max(0, iv.startSec / tempoFactor).toFixed(3)),
       endSec: Number(Math.min(targetDurationSec, iv.endSec / tempoFactor).toFixed(3)),
     }))
-    .filter((iv) => iv.endSec - iv.startSec > 0.08);
+    .filter((iv) => iv.endSec - iv.startSec > 0.06);
 }
 
 /**
- * Aligns N sentences monotonically onto M detected acoustic speech intervals.
- * - When M >= N: dynamic programming assigns contiguous clusters of speech intervals to each sentence
- *   matching relative speaking weights so sentence transitions lock to real breath pauses.
- * - When M < N or empty: distributes sentences by speaking weight over active speech or total duration.
+ * Aligns N sentences monotonically onto detected acoustic speech intervals.
+ * Maps cumulative spoken-weight onto active speech time and snaps sentence boundaries
+ * softly to nearby breath pauses (allowing multiple fast sentences inside one interval
+ * or one long sentence across multiple intervals without cascading shift).
  */
 function alignSentencesToSpeech(
   sentences: { slideIdx: number; text: string }[],
@@ -217,21 +368,26 @@ function alignSentencesToSpeech(
   const N = sentences.length;
   if (N === 0) return [];
 
-  const validIntervals = (speechIntervals ?? []).filter(
-    (iv) => iv.endSec > iv.startSec && iv.startSec < totalDurationSec
-  );
+  const validIntervals = (speechIntervals ?? [])
+    .filter((iv) => iv.endSec > iv.startSec && iv.startSec < totalDurationSec)
+    .map((iv) => ({
+      startSec: Math.max(0, iv.startSec),
+      endSec: Math.min(totalDurationSec, iv.endSec),
+    }));
 
-  const weights = sentences.map((s) => estimateTextWeight(s.text));
-  const totalWeight = Math.max(1, weights.reduce((a, b) => a + b, 0));
+  const spokenWeights = sentences.map((s) => estimateTextSpokenWeight(s.text));
+  const totalSpokenWeight = Math.max(1, spokenWeights.reduce((a, b) => a + b, 0));
 
-  // Fallback / continuous speech path: distribute across [0, totalDurationSec] by speaking weight
-  if (validIntervals.length < 2) {
+  if (validIntervals.length === 0) {
+    // Fallback when no acoustic data is available: use spoken + pause weight across wall time
+    const fullWeights = sentences.map((s) => estimateTextWeight(s.text));
+    const totalFull = Math.max(1, fullWeights.reduce((a, b) => a + b, 0));
     let cursor = 0;
     return sentences.map((s, idx) => {
       const isLast = idx === N - 1;
       const dur = isLast
         ? Math.max(0.4, totalDurationSec - cursor)
-        : (weights[idx] / totalWeight) * totalDurationSec;
+        : (fullWeights[idx] / totalFull) * totalDurationSec;
       const startSec = Number(cursor.toFixed(2));
       const endSec = Number((isLast ? totalDurationSec : cursor + dur).toFixed(2));
       cursor = endSec;
@@ -245,59 +401,27 @@ function alignSentencesToSpeech(
     });
   }
 
-  const M = validIntervals.length;
+  const totalSpeechDur = Math.max(
+    0.5,
+    validIntervals.reduce((sum, iv) => sum + (iv.endSec - iv.startSec), 0)
+  );
 
-  if (M >= N) {
-    // DP: partition M intervals into N contiguous non-empty groups minimizing relative weight error
-    const ivDur = validIntervals.map((iv) => iv.endSec - iv.startSec);
-    const totalSpeechDur = Math.max(0.5, ivDur.reduce((a, b) => a + b, 0));
-
-    const prefixIv = [0];
-    for (let j = 0; j < M; j++) prefixIv.push(prefixIv[j] + ivDur[j]);
-
-    const targetFrac = weights.map((w) => w / totalWeight);
-    const INF = 1e9;
-    const dp: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(INF));
-    const prevSplit: number[][] = Array.from({ length: N + 1 }, () => Array(M + 1).fill(0));
-    dp[0][0] = 0;
-
-    for (let i = 1; i <= N; i++) {
-      for (let j = i; j <= M - (N - i); j++) {
-        for (let k = i - 1; k < j; k++) {
-          const groupFrac = (prefixIv[j] - prefixIv[k]) / totalSpeechDur;
-          const cost = Math.pow(groupFrac - targetFrac[i - 1], 2) + dp[i - 1][k];
-          if (cost < dp[i][j]) {
-            dp[i][j] = cost;
-            prevSplit[i][j] = k;
-          }
-        }
-      }
+  // Extract pauses between consecutive active speech intervals
+  const pauses: SilencePause[] = [];
+  for (let i = 1; i < validIntervals.length; i++) {
+    const gapStart = validIntervals[i - 1].endSec;
+    const gapEnd = validIntervals[i].startSec;
+    const gapDur = gapEnd - gapStart;
+    if (gapDur >= 0.08) {
+      pauses.push({
+        startSec: gapStart,
+        endSec: gapEnd,
+        durationSec: gapDur,
+        midSec: (gapStart + gapEnd) / 2,
+      });
     }
-
-    const groups: SpeechInterval[][] = Array(N);
-    let endIdx = M;
-    for (let i = N; i >= 1; i--) {
-      const startIdx = prevSplit[i][endIdx];
-      groups[i - 1] = validIntervals.slice(startIdx, endIdx);
-      endIdx = startIdx;
-    }
-
-    return sentences.map((s, idx) => {
-      const ivs = groups[idx];
-      const startSec = Number(ivs[0].startSec.toFixed(2));
-      const endSec = Number(ivs[ivs.length - 1].endSec.toFixed(2));
-      return {
-        slideIdx: s.slideIdx,
-        text: s.text,
-        startSec,
-        endSec,
-        activeIntervals: ivs,
-      };
-    });
   }
 
-  // When fewer acoustic intervals than sentences (0 < M < N): map cumulative sentence weights onto active speech time
-  const totalSpeechDur = validIntervals.reduce((sum, iv) => sum + (iv.endSec - iv.startSec), 0);
   const mapSpeechOffsetToWall = (speechOffset: number): number => {
     let rem = Math.max(0, speechOffset);
     for (const iv of validIntervals) {
@@ -310,29 +434,77 @@ function alignSentencesToSpeech(
     return validIntervals[validIntervals.length - 1].endSec;
   };
 
-  let cumWeight = 0;
+  // Compute boundary timestamps b[0..N] monotonically:
+  // b[0] = first speech start, b[N] = last speech end.
+  // Intermediate boundaries i = 1..N-1 snap to the best nearby acoustic pause if within +-1.05s.
+  const boundariesStart: number[] = new Array(N).fill(0);
+  const boundariesEnd: number[] = new Array(N).fill(0);
+  boundariesStart[0] = validIntervals[0].startSec;
+  boundariesEnd[N - 1] = validIntervals[validIntervals.length - 1].endSec;
+
+  let cumSpoken = 0;
+  let lastBoundaryWall = boundariesStart[0];
+  let lastUsedPauseIdx = -1;
+
+  for (let i = 0; i < N - 1; i++) {
+    cumSpoken += spokenWeights[i];
+    const targetSpeechOffset = (cumSpoken / totalSpokenWeight) * totalSpeechDur;
+    const predictedWall = mapSpeechOffsetToWall(targetSpeechOffset);
+
+    // Reserve at least 0.35s per remaining sentence
+    const maxAllowedWall = boundariesEnd[N - 1] - 0.35 * (N - 1 - i);
+    const minAllowedWall = lastBoundaryWall + 0.35;
+
+    let bestPauseIdx = -1;
+    let bestScore = -Infinity;
+
+    for (let pIdx = lastUsedPauseIdx + 1; pIdx < pauses.length; pIdx++) {
+      const p = pauses[pIdx];
+      if (p.startSec < minAllowedWall) continue;
+      if (p.endSec > maxAllowedWall) break;
+
+      const dist = Math.abs(p.midSec - predictedWall);
+      if (dist > 1.15) continue;
+
+      // Stronger acoustic pauses (>= 0.22s) are strong sentence boundary anchors
+      const score = Math.min(0.8, p.durationSec) * 2.2 - dist;
+      if (score > bestScore) {
+        bestScore = score;
+        bestPauseIdx = pIdx;
+      }
+    }
+
+    if (bestPauseIdx >= 0 && bestScore > -0.45) {
+      const p = pauses[bestPauseIdx];
+      boundariesEnd[i] = p.startSec;
+      boundariesStart[i + 1] = p.endSec;
+      lastBoundaryWall = p.endSec;
+      lastUsedPauseIdx = bestPauseIdx;
+    } else {
+      const clampedWall = Math.max(minAllowedWall, Math.min(maxAllowedWall, predictedWall));
+      boundariesEnd[i] = clampedWall;
+      boundariesStart[i + 1] = clampedWall;
+      lastBoundaryWall = clampedWall;
+    }
+  }
+
   return sentences.map((s, idx) => {
-    const startSpeech = (cumWeight / totalWeight) * totalSpeechDur;
-    cumWeight += weights[idx];
-    const endSpeech = (cumWeight / totalWeight) * totalSpeechDur;
-    const startSec = Number(mapSpeechOffsetToWall(startSpeech).toFixed(2));
-    const endSec = Number(
-      (idx === N - 1 ? validIntervals[validIntervals.length - 1].endSec : mapSpeechOffsetToWall(endSpeech)).toFixed(2)
-    );
+    const startSec = Number(boundariesStart[idx].toFixed(2));
+    const endSec = Number(Math.max(startSec + 0.25, boundariesEnd[idx]).toFixed(2));
 
     const active = validIntervals
       .map((iv) => ({
         startSec: Math.max(startSec, iv.startSec),
         endSec: Math.min(endSec, iv.endSec),
       }))
-      .filter((iv) => iv.endSec > iv.startSec + 0.05);
+      .filter((iv) => iv.endSec - iv.startSec > 0.04);
 
     return {
       slideIdx: s.slideIdx,
       text: s.text,
       startSec,
-      endSec: Math.max(startSec + 0.3, endSec),
-      activeIntervals: active.length > 0 ? active : [{ startSec, endSec: Math.max(startSec + 0.3, endSec) }],
+      endSec,
+      activeIntervals: active.length > 0 ? active : [{ startSec, endSec }],
     };
   });
 }
@@ -499,6 +671,129 @@ function splitBalancedWordChunks(phrase: string, maxWordsPerCue: number): string
  * - Allocates cue timing strictly proportional to speaking-time weight (syllables/digits/punctuation)
  *   aligned to acoustic speech intervals when available.
  */
+export interface PlannedCueItem {
+  index: number;
+  slideIdx: number;
+  sentenceIdx: number;
+  text: string;
+}
+
+export function splitSentenceIntoChunks(sentenceText: string, wordsPerCue: number): string[] {
+  const subClauses = sentenceText
+    .split(/(?<=[,;:])\s+/)
+    .map((c) => c.trim())
+    .filter(Boolean);
+
+  const chunks: string[] = [];
+  for (const clause of subClauses.length > 0 ? subClauses : [sentenceText]) {
+    const clauseWords = clause.split(/\s+/).filter(Boolean);
+    if (
+      chunks.length > 0 &&
+      clauseWords.length <= 2 &&
+      chunks[chunks.length - 1].split(/\s+/).length + clauseWords.length <= wordsPerCue + 1
+    ) {
+      chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${clause}`.trim();
+    } else {
+      chunks.push(...splitBalancedWordChunks(clause, wordsPerCue));
+    }
+  }
+  return chunks;
+}
+
+export function buildCanonicalCuePlan(
+  script: GeneratedScript,
+  totalAudioDurationSec: number,
+  wordsPerCue: number = 4
+): { groups: SlidePhraseGroup[]; cues: PlannedCueItem[] } {
+  const safeDuration = Math.max(8, totalAudioDurationSec);
+  const groups = buildSlidePhraseGroups(script, safeDuration);
+  const cues: PlannedCueItem[] = [];
+  let sentenceCounter = 0;
+
+  groups.forEach((g, slideIdx) => {
+    g.sentences.forEach((sentence) => {
+      const chunks = splitSentenceIntoChunks(sentence, wordsPerCue);
+      for (const chunk of chunks) {
+        cues.push({
+          index: cues.length,
+          slideIdx,
+          sentenceIdx: sentenceCounter,
+          text: chunk,
+        });
+      }
+      sentenceCounter++;
+    });
+  });
+
+  return { groups, cues };
+}
+
+/**
+ * Builds contiguous TimedSlides from already-aligned SubtitleCues + slide ownership.
+ */
+export function buildSlidesFromAlignedCues(
+  groups: SlidePhraseGroup[],
+  cueSlideIndices: number[],
+  cues: SubtitleCue[],
+  totalDurationSec: number
+): TimedSlide[] {
+  const safeDuration = Math.max(4, Number(totalDurationSec.toFixed(2)));
+  const rawBounds = groups.map((_, sIdx) => {
+    let firstStart: number | null = null;
+    let lastEnd: number | null = null;
+    cues.forEach((cue, i) => {
+      if (cueSlideIndices[i] === sIdx) {
+        if (firstStart === null || cue.startSec < firstStart) firstStart = cue.startSec;
+        if (lastEnd === null || cue.endSec > lastEnd) lastEnd = cue.endSec;
+      }
+    });
+    return { start: firstStart ?? 0, end: lastEnd ?? safeDuration };
+  });
+
+  const contiguousBounds: { startSec: number; endSec: number }[] = [];
+  for (let idx = 0; idx < groups.length; idx++) {
+    const prevEnd = idx === 0 ? 0 : contiguousBounds[idx - 1].endSec;
+    let nextEnd = safeDuration;
+    if (idx < groups.length - 1) {
+      const midpoint = (rawBounds[idx].end + rawBounds[idx + 1].start) / 2;
+      nextEnd = Number(
+        Math.max(
+          prevEnd + 1.0,
+          Math.min(safeDuration - 1.0 * (groups.length - 1 - idx), midpoint)
+        ).toFixed(2)
+      );
+    }
+    contiguousBounds.push({
+      startSec: Number(prevEnd.toFixed(2)),
+      endSec: Number(nextEnd.toFixed(2)),
+    });
+  }
+
+  return groups.map((g, idx) => {
+    const bounds = contiguousBounds[idx];
+    return {
+      id: `slide-${idx + 1}`,
+      heading: g.seg.heading,
+      narration: g.text,
+      visualCue: g.seg.visualCue,
+      codeSnippet: g.seg.codeSnippet,
+      codeLanguage: g.seg.codeLanguage,
+      highlightLine: g.seg.highlightLine,
+      startSec: bounds.startSec,
+      endSec: bounds.endSec,
+      durationSec: Number((bounds.endSec - bounds.startSec).toFixed(2)),
+      slideIndex: idx + 1,
+      totalSlides: groups.length,
+    };
+  });
+}
+
+/**
+ * Generates tightly synchronized subtitle cues:
+ * - Breaks at sentence boundaries first so cues never cross breath pauses.
+ * - Uses balanced word chunks (no 1-word leftovers).
+ * - Allocates cue timing across active speech purely by spoken weight (without punctuation pause double-counting).
+ */
 export function buildSubtitleCues(
   slides: TimedSlide[],
   wordsPerCue: number = 5,
@@ -521,33 +816,13 @@ export function buildSubtitleCues(
   const cues: SubtitleCue[] = [];
 
   for (const sentence of alignedSentences) {
-    // Further split on internal commas/semicolons when splitting into chunks so phrasing stays natural
-    const subClauses = sentence.text
-      .split(/(?<=[,;:])\s+/)
-      .map((c) => c.trim())
-      .filter(Boolean);
-
-    const chunks: string[] = [];
-    for (const clause of subClauses.length > 0 ? subClauses : [sentence.text]) {
-      const clauseWords = clause.split(/\s+/).filter(Boolean);
-      // Merge very short trailing clause (<= 2 words) into previous chunk if it fits cleanly
-      if (
-        chunks.length > 0 &&
-        clauseWords.length <= 2 &&
-        chunks[chunks.length - 1].split(/\s+/).length + clauseWords.length <= wordsPerCue + 1
-      ) {
-        chunks[chunks.length - 1] = `${chunks[chunks.length - 1]} ${clause}`.trim();
-      } else {
-        chunks.push(...splitBalancedWordChunks(clause, wordsPerCue));
-      }
-    }
-
+    const chunks = splitSentenceIntoChunks(sentence.text, wordsPerCue);
     if (chunks.length === 0) continue;
 
-    const chunkWeights = chunks.map((c) => estimateTextWeight(c));
+    // Distribute strictly by pure spoken weight inside active intervals
+    const chunkWeights = chunks.map((c) => estimateTextSpokenWeight(c));
     const totalSentenceWeight = Math.max(1, chunkWeights.reduce((a, b) => a + b, 0));
 
-    // Distribute sentence's active speech duration across its chunks proportionally by speaking weight
     const totalActiveSec = Math.max(
       0.2,
       sentence.activeIntervals.reduce((sum, iv) => sum + (iv.endSec - iv.startSec), 0)
@@ -612,9 +887,13 @@ export function generateAssSubtitles(
   cues: SubtitleCue[],
   width: number,
   height: number,
-  mode: 'landscape' | 'shorts'
+  mode: 'landscape' | 'shorts',
+  options?: { captionSizeScale?: number; visualTheme?: VisualThemeId }
 ): string {
-  const fontSize = mode === 'shorts' ? Math.round(width * 0.056) : Math.round(height * 0.05);
+  const scale = Math.max(0.85, Math.min(1.3, options?.captionSizeScale ?? 1.0));
+  const palette = VISUAL_THEME_PALETTES[options?.visualTheme ?? 'midnight_blue'];
+  const baseSize = mode === 'shorts' ? width * 0.056 : height * 0.05;
+  const fontSize = Math.round(baseSize * scale);
   const marginV = mode === 'shorts' ? Math.round(height * 0.16) : Math.round(height * 0.075);
   const marginH = Math.round(width * 0.08);
 
@@ -627,7 +906,7 @@ ScaledBorderAndShadow: yes
 
 [V4+ Styles]
 Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,DejaVu Sans,${fontSize},&H00F8FAFC,&H003B82F6,&H00090D16,&HC80B1120,-1,0,0,0,100,100,0,0,3,3,0,2,${marginH},${marginH},${marginV},1
+Style: Caption,DejaVu Sans,${fontSize},&H00F8FAFC,&H003B82F6,${palette.captionOutlineHex},&HC80B1120,-1,0,0,0,100,100,0,0,3,3,0,2,${marginH},${marginH},${marginV},1
 
 [Events]
 Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text`;
@@ -677,15 +956,18 @@ export function generateSlideSvg(
   width: number,
   height: number,
   mode: 'landscape' | 'shorts',
-  transparentBg: boolean = false
+  transparentBg: boolean = false,
+  options?: { visualTheme?: VisualThemeId; codeCardMaxLines?: number }
 ): string {
+  const palette = VISUAL_THEME_PALETTES[options?.visualTheme ?? 'midnight_blue'];
+  const maxLinesCap = Math.max(6, Math.min(11, Math.round(options?.codeCardMaxLines ?? 10)));
   const padX = mode === 'shorts' ? Math.round(width * 0.065) : Math.round(width * 0.06);
   const formatText = FORMAT_BADGE_TEXT[meta.format];
   const titleLines = wrapLines(slide.heading, mode === 'shorts' ? 24 : 44, 2);
   const codeLines = (slide.codeSnippet || '// Code preview')
     .replace(/\t/g, '  ')
     .split(/\r?\n/)
-    .slice(0, mode === 'shorts' ? 11 : 10);
+    .slice(0, Math.min(maxLinesCap, mode === 'shorts' ? 11 : 10));
 
   const headerY = mode === 'shorts' ? Math.round(height * 0.09) : Math.round(height * 0.09);
   const titleStartY = mode === 'shorts' ? Math.round(height * 0.145) : Math.round(height * 0.165);
@@ -708,8 +990,8 @@ export function generateSlideSvg(
     ? ''
     : `<defs>
         <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
-          <stop offset="0%" stop-color="#090D16"/>
-          <stop offset="100%" stop-color="#111827"/>
+          <stop offset="0%" stop-color="${palette.bgStart}"/>
+          <stop offset="100%" stop-color="${palette.bgEnd}"/>
         </linearGradient>
       </defs>
       <rect width="${width}" height="${height}" fill="url(#bgGrad)"/>`;
@@ -721,7 +1003,7 @@ export function generateSlideSvg(
       const y = cardY + Math.round(codeFontSize * 3.1) + idx * codeLineHeight;
       const isHighlighted = lineNo === slide.highlightLine;
       const highlightRect = isHighlighted
-        ? `<rect x="${cardX + 8}" y="${y - codeFontSize}" width="${cardW - 16}" height="${codeLineHeight}" rx="6" fill="#2563EB" fill-opacity="0.18"/>`
+        ? `<rect x="${cardX + 8}" y="${y - codeFontSize}" width="${cardW - 16}" height="${codeLineHeight}" rx="6" fill="${palette.highlightFill}" fill-opacity="0.18"/>`
         : '';
 
       const tokens = tokenizeCodeLine(truncated);
@@ -730,7 +1012,7 @@ export function generateSlideSvg(
         .join('');
 
       return `${highlightRect}
-      <text x="${cardX + 26}" y="${y}" font-family="JetBrains Mono, DejaVu Sans Mono" font-size="${codeFontSize}" fill="${isHighlighted ? '#93C5FD' : '#475569'}">${String(lineNo).padStart(2, '0')}</text>
+      <text x="${cardX + 26}" y="${y}" font-family="JetBrains Mono, DejaVu Sans Mono" font-size="${codeFontSize}" fill="${isHighlighted ? palette.highlightLineNo : '#475569'}">${String(lineNo).padStart(2, '0')}</text>
       <text x="${cardX + 26 + codeFontSize * 2.3}" y="${y}" font-family="JetBrains Mono, DejaVu Sans Mono" font-size="${codeFontSize}">${tspans}</text>`;
     })
     .join('\n');
@@ -744,15 +1026,15 @@ export function generateSlideSvg(
 
   return `<svg xmlns="http://www.w3.org/2000/svg" width="${width}" height="${height}" viewBox="0 0 ${width} ${height}">
   ${bgLayer}
-  <rect x="${padX}" y="${progressY}" width="${cardW}" height="4" rx="2" fill="#1E293B"/>
-  <rect x="${padX}" y="${progressY}" width="${progressW}" height="4" rx="2" fill="#3B82F6"/>
+  <rect x="${padX}" y="${progressY}" width="${cardW}" height="4" rx="2" fill="${palette.cardBorder}"/>
+  <rect x="${padX}" y="${progressY}" width="${progressW}" height="4" rx="2" fill="${palette.accentHex}"/>
 
-  <text x="${padX}" y="${headerY}" font-family="JetBrains Mono, DejaVu Sans Mono" font-size="${Math.round(width * (mode === 'shorts' ? 0.025 : 0.015))}" font-weight="bold" fill="#60A5FA">${escapeXml(formatText)}  ·  ${escapeXml(meta.sourceLabel)}  ·  ${slide.slideIndex}/${slide.totalSlides}</text>
+  <text x="${padX}" y="${headerY}" font-family="JetBrains Mono, DejaVu Sans Mono" font-size="${Math.round(width * (mode === 'shorts' ? 0.025 : 0.015))}" font-weight="bold" fill="${palette.accentSoftHex}">${escapeXml(formatText)}  ·  ${escapeXml(meta.sourceLabel)}  ·  ${slide.slideIndex}/${slide.totalSlides}</text>
 
   ${titleElements}
 
-  <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${cardH}" rx="16" fill="#0F172A" fill-opacity="0.92" stroke="#1E293B" stroke-width="2"/>
-  <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${Math.round(codeFontSize * 2.1)}" rx="16" fill="#1E293B" fill-opacity="0.75"/>
+  <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${cardH}" rx="16" fill="${palette.cardBg}" fill-opacity="0.92" stroke="${palette.cardBorder}" stroke-width="2"/>
+  <rect x="${cardX}" y="${cardY}" width="${cardW}" height="${Math.round(codeFontSize * 2.1)}" rx="16" fill="${palette.cardHeaderBg}" fill-opacity="0.75"/>
   <circle cx="${cardX + 24}" cy="${cardY + Math.round(codeFontSize * 1.05)}" r="5" fill="#EF4444" fill-opacity="0.8"/>
   <circle cx="${cardX + 42}" cy="${cardY + Math.round(codeFontSize * 1.05)}" r="5" fill="#F59E0B" fill-opacity="0.8"/>
   <circle cx="${cardX + 60}" cy="${cardY + Math.round(codeFontSize * 1.05)}" r="5" fill="#10B981" fill-opacity="0.8"/>

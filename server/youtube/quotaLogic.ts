@@ -8,7 +8,7 @@ import type {
 } from '../../shared/types';
 
 export const YOUTUBE_QUOTA_COSTS = {
-  'videos.insert': 1600,
+  'videos.insert': 1, // Dedicated daily upload allocation (100/day default, separate from 10,000 general units)
   'channels.list': 1,
   'videos.list': 1,
   'analytics.query': 1,
@@ -20,6 +20,7 @@ export const DEFAULT_YOUTUBE_SETTINGS: YouTubeSettings = {
   abTitleStrategy: 'alternate',
   uploadLandscape: true,
   uploadShorts: true,
+  dailyUploadLimit: 100,
   dailyQuotaLimit: 10_000,
   safetyReserveUnits: 400,
   maxUploadRetries: 3,
@@ -27,6 +28,7 @@ export const DEFAULT_YOUTUBE_SETTINGS: YouTubeSettings = {
 
 export interface PersistedQuotaLedger {
   datePt: string;
+  uploadsUsed?: number;
   usedUnits: number;
   entries: QuotaLedgerEntry[];
 }
@@ -80,11 +82,16 @@ export function normalizeQuotaLedger(
   if (ledger.datePt !== currentPt) {
     return {
       datePt: currentPt,
+      uploadsUsed: 0,
       usedUnits: 0,
       entries: [],
     };
   }
-  return ledger;
+  const uploadsFromEntries = ledger.entries.filter((e) => e.action === 'videos.insert').length;
+  return {
+    ...ledger,
+    uploadsUsed: typeof ledger.uploadsUsed === 'number' ? ledger.uploadsUsed : uploadsFromEntries,
+  };
 }
 
 export function buildQuotaState(
@@ -93,23 +100,24 @@ export function buildQuotaState(
   now: Date = new Date()
 ): QuotaState {
   const normalized = normalizeQuotaLedger(ledger, now);
-  const dailyLimit = Math.max(1600, settings.dailyQuotaLimit);
-  const safetyReserve = Math.max(0, Math.min(dailyLimit - 1600, settings.safetyReserveUnits));
+  const uploadLimit = Math.max(1, settings.dailyUploadLimit || 100);
+  const uploadsUsedToday = Math.max(0, normalized.uploadsUsed ?? 0);
+  const uploadsRemainingToday = Math.max(0, uploadLimit - uploadsUsedToday);
+
+  const dailyLimit = Math.max(100, settings.dailyQuotaLimit || 10_000);
+  const safetyReserve = Math.max(0, Math.min(dailyLimit - 10, settings.safetyReserveUnits));
   const usedUnits = Math.max(0, normalized.usedUnits);
   const remainingUnits = Math.max(0, dailyLimit - usedUnits);
-  const uploadBudgetRemaining = Math.max(0, dailyLimit - safetyReserve - usedUnits);
-  const uploadsRemainingToday = Math.floor(
-    uploadBudgetRemaining / YOUTUBE_QUOTA_COSTS['videos.insert']
-  );
 
   return {
     datePt: normalized.datePt,
+    uploadLimit,
+    uploadsUsedToday,
+    uploadsRemainingToday,
     dailyLimit,
     safetyReserve,
     usedUnits,
     remainingUnits,
-    uploadBudgetRemaining,
-    uploadsRemainingToday,
     nextResetUtc: getNextPacificMidnightIso(now),
     entries: normalized.entries.slice(0, 40),
   };
@@ -125,12 +133,12 @@ export function canAffordQuota(
   const state = buildQuotaState(ledger, settings, now);
 
   if (action === 'videos.insert') {
-    if (state.uploadBudgetRemaining < cost) {
+    if (state.uploadsRemainingToday < cost) {
       return {
         allowed: false,
         cost,
         state,
-        reason: `Daily upload quota guard reached (${state.usedUnits}/${state.dailyLimit} units used, ${state.safetyReserve} reserve protected). Next PT reset at ${state.nextResetUtc}.`,
+        reason: `Daily videos.insert upload cap reached (${state.uploadsUsedToday}/${state.uploadLimit} calls used today). Next PT reset at ${state.nextResetUtc}.`,
       };
     }
     return { allowed: true, cost, state };
@@ -141,7 +149,7 @@ export function canAffordQuota(
       allowed: false,
       cost,
       state,
-      reason: `Daily YouTube API quota exhausted (${state.usedUnits}/${state.dailyLimit}). Next PT reset at ${state.nextResetUtc}.`,
+      reason: `Daily YouTube general API quota exhausted (${state.usedUnits}/${state.dailyLimit} units). Next PT reset at ${state.nextResetUtc}.`,
     };
   }
 
@@ -164,9 +172,11 @@ export function recordQuotaUsage(
     detail,
   };
 
+  const isUpload = action === 'videos.insert';
   return {
     datePt: normalized.datePt,
-    usedUnits: normalized.usedUnits + cost,
+    uploadsUsed: (normalized.uploadsUsed ?? 0) + (isUpload ? cost : 0),
+    usedUnits: normalized.usedUnits + (isUpload ? 0 : cost),
     entries: [entry, ...normalized.entries].slice(0, 100),
   };
 }

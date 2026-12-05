@@ -220,12 +220,13 @@ export interface QuotaLedgerEntry {
 
 export interface QuotaState {
   datePt: string;
+  uploadLimit: number;
+  uploadsUsedToday: number;
+  uploadsRemainingToday: number;
   dailyLimit: number;
   safetyReserve: number;
   usedUnits: number;
   remainingUnits: number;
-  uploadBudgetRemaining: number;
-  uploadsRemainingToday: number;
   nextResetUtc: string;
   entries: QuotaLedgerEntry[];
 }
@@ -236,6 +237,7 @@ export interface YouTubeSettings {
   abTitleStrategy: 'alternate' | 'always_a' | 'always_b';
   uploadLandscape: boolean;
   uploadShorts: boolean;
+  dailyUploadLimit: number;
   dailyQuotaLimit: number;
   safetyReserveUnits: number;
   maxUploadRetries: number;
@@ -336,6 +338,92 @@ export interface AnalyticsDashboardPayload {
   postingRecommendation: OptimalSlotsRecommendation;
   suggestions: DashboardSuggestion[];
 }
+
+export type VisualThemeId =
+  | 'midnight_blue'
+  | 'emerald_terminal'
+  | 'amber_forge'
+  | 'crimson_pulse'
+  | 'high_contrast_slate';
+
+export interface StrategyGenome {
+  targetWordCountMin: number;
+  targetWordCountMax: number;
+  segmentCount: number;
+  hookStyleDirective: string;
+  systemInstructionAddendum: string;
+  titleStyleA: string;
+  titleStyleB: string;
+  preferredVoice: GeminiVoiceName;
+  shortsTargetDurationSec: number;
+  visualTheme: VisualThemeId;
+  captionSizeScale: number;
+  wordsPerCueShorts: number;
+  wordsPerCueLandscape: number;
+  showWaveform: boolean;
+  codeCardMaxLines: number;
+  formatWeights: Record<VideoFormat, number>;
+  sourceWeights: Record<SourceOrigin, number>;
+  keywordBoosts: string[];
+  keywordPenalties: string[];
+  hnMinScore: number;
+  preferredAbTitleStrategy: YouTubeSettings['abTitleStrategy'];
+  uploadLandscape: boolean;
+  uploadShorts: boolean;
+}
+
+export interface SelfOptimizeGuardrails {
+  autoOptimizeEnabled: boolean;
+  autoEveryNRuns: number;
+  minHoursBetweenAutoEdits: number;
+  allowScriptEdits: boolean;
+  allowVisualEdits: boolean;
+  allowTopicEdits: boolean;
+  allowVoiceEdits: boolean;
+  allowScheduleEdits: boolean;
+  allowYouTubeEdits: boolean;
+}
+
+export interface StrategyChangeDiff {
+  field: string;
+  category: 'script' | 'visual' | 'topics' | 'voice' | 'schedule' | 'youtube';
+  label: string;
+  before: string;
+  after: string;
+}
+
+export interface SelfOptimizationRevision {
+  id: string;
+  revisionNumber: number;
+  createdAt: string;
+  triggeredBy: 'manual' | 'auto_analytics' | 'auto_worker';
+  goalFocus?: string;
+  evidenceBasis: 'youtube_analytics' | 'local_runs_audit';
+  diagnosis: string;
+  hypothesis: string;
+  expectedImpact: string;
+  changes: StrategyChangeDiff[];
+  genomeBefore: StrategyGenome;
+  genomeAfter: StrategyGenome;
+  metricsSnapshot: {
+    totalVideos: number;
+    totalViews: number;
+    avgRetentionPercent: number;
+    avgCtrPercent: number | null;
+    recentRunsCount: number;
+  };
+  rolledBackAt?: string;
+}
+
+export interface SelfOptimizationStatePayload {
+  activeRevisionNumber: number;
+  lastOptimizedAt?: string;
+  runsSinceLastOptimization: number;
+  genome: StrategyGenome;
+  guardrails: SelfOptimizeGuardrails;
+  revisions: SelfOptimizationRevision[];
+}
+
 
 
 

@@ -25,7 +25,7 @@ interface DashboardViewProps {
   onSyncAnalytics: () => Promise<void>;
   onApplyWindows: () => Promise<void>;
   onApplyAbStrategy: (strategy: YouTubeSettings['abTitleStrategy']) => Promise<void>;
-  onNavigateToTab: (tab: 'studio' | 'youtube' | 'schedule') => void;
+  onNavigateToTab: (tab: 'studio' | 'youtube' | 'schedule' | 'optimize') => void;
 }
 
 const FORMAT_LABELS: Record<VideoFormat, string> = {
@@ -142,6 +142,13 @@ export function DashboardView({
         </div>
 
         <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => onNavigateToTab('optimize')}
+            className="rounded-lg border border-slate-700 bg-slate-800/80 px-3.5 py-2 text-xs font-medium text-slate-100 hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            Self-Optimization
+          </button>
           {!youtube.auth.connected && (
             <button
               type="button"

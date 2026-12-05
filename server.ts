@@ -20,7 +20,7 @@ import type {
   YouTubeStatePayload,
   YouTubeUploadVariant,
 } from './shared/types';
-import { annotateAndRankTopics, getNextFormat } from './server/pipeline/dedup';
+import { annotateAndRankTopics } from './server/pipeline/dedup';
 import { fetchAllContentSources } from './server/pipeline/sources';
 import { generateVideoScript } from './server/pipeline/scriptGenerator';
 import { synthesizeVoiceover } from './server/pipeline/ttsEngine';
@@ -64,6 +64,15 @@ import {
   syncYouTubeAnalytics,
 } from './server/analytics/youtubeAnalytics';
 import { computeOptimalPostingSlots } from './server/scheduler/scheduleLogic';
+import { selectAdaptiveFormat } from './server/optimizer/selfOptimizeLogic';
+import { readSelfOptimizationState } from './server/optimizer/selfOptimizeStore';
+import {
+  resetOptimizerToBaseline,
+  rollbackToRevision,
+  runSelfOptimization,
+  updateOptimizerGuardrails,
+} from './server/optimizer/selfOptimizer';
+import type { SelfOptimizeGuardrails } from './shared/types';
 
 const PORT = Number(process.env.PORT) || 3000;
 
@@ -193,7 +202,7 @@ async function createApp(): Promise<express.Express> {
         resolution?: VideoResolution;
       };
 
-      const state = await readState();
+      const [state, optState] = await Promise.all([readState(), readSelfOptimizationState()]);
       const freshTopics = state.topics.filter((t) => !t.onCooldown);
       const selectedTopic: TopicItem | undefined =
         (topicId ? state.topics.find((t) => t.id === topicId) : undefined) ??
@@ -205,10 +214,11 @@ async function createApp(): Promise<express.Express> {
         return;
       }
 
-      const chosenFormat = format ?? getNextFormat(state.runs.map((r) => r.format));
+      const chosenFormat =
+        format ?? selectAdaptiveFormat(state.runs.map((r) => r.format), optState.genome.formatWeights);
       const related = freshTopics.filter((t) => t.id !== selectedTopic.id).slice(0, 3);
 
-      const script = await generateVideoScript(selectedTopic, chosenFormat, related);
+      const script = await generateVideoScript(selectedTopic, chosenFormat, related, optState.genome);
       const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
 
       const newRun: VideoRun = {
@@ -219,7 +229,7 @@ async function createApp(): Promise<express.Express> {
         topic: selectedTopic,
         script,
         ttsProvider: ttsProvider ?? state.config.defaultTtsProvider,
-        ttsVoice: ttsVoice ?? state.config.defaultTtsVoice,
+        ttsVoice: ttsVoice ?? optState.genome.preferredVoice ?? state.config.defaultTtsVoice,
         resolution: resolution ?? state.config.defaultResolution,
       };
 
@@ -350,6 +360,7 @@ async function createApp(): Promise<express.Express> {
         return;
       }
 
+      const optState = await readSelfOptimizationState();
       const chosenRes = resolution ?? run.resolution;
       const { stockMediaUsed } = await renderDualFormatVideos({
         script: run.script,
@@ -358,6 +369,7 @@ async function createApp(): Promise<express.Express> {
         audioDurationSec: run.audioDurationSec ?? 30,
         resolution: chosenRes,
         outputDir: outDir,
+        genome: optState.genome,
       });
 
       const updatedRun: VideoRun = {
@@ -670,9 +682,13 @@ async function createApp(): Promise<express.Express> {
           typeof incoming.uploadShorts === 'boolean'
             ? incoming.uploadShorts
             : current.uploadShorts,
+        dailyUploadLimit:
+          typeof incoming.dailyUploadLimit === 'number' && Number.isFinite(incoming.dailyUploadLimit)
+            ? Math.max(1, Math.min(10_000, Math.round(incoming.dailyUploadLimit)))
+            : current.dailyUploadLimit,
         dailyQuotaLimit:
           typeof incoming.dailyQuotaLimit === 'number' && Number.isFinite(incoming.dailyQuotaLimit)
-            ? Math.max(1600, Math.min(1_000_000, Math.round(incoming.dailyQuotaLimit)))
+            ? Math.max(100, Math.min(1_000_000, Math.round(incoming.dailyQuotaLimit)))
             : current.dailyQuotaLimit,
         safetyReserveUnits:
           typeof incoming.safetyReserveUnits === 'number' &&
@@ -820,6 +836,65 @@ async function createApp(): Promise<express.Express> {
         youtube: await buildYouTubeStatePayload(sessionToken),
         analytics: await getAnalyticsDashboard(),
       });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  // Autonomous Self-Optimization Engine
+  app.get('/api/optimizer', async (_req, res) => {
+    try {
+      res.json(await readSelfOptimizationState());
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.put('/api/optimizer/guardrails', async (req, res) => {
+    try {
+      const incoming = req.body as Partial<SelfOptimizeGuardrails>;
+      const next = await updateOptimizerGuardrails(incoming);
+      res.json(next);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/optimizer/run', async (req, res) => {
+    try {
+      const sessionToken = extractBearerToken(req);
+      const { goalFocus } = (req.body ?? {}) as { goalFocus?: string };
+      const outcome = await runSelfOptimization({
+        triggeredBy: 'manual',
+        goalFocus,
+        sessionToken,
+      });
+      res.json(outcome);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(500).json({ error: msg });
+    }
+  });
+
+  app.post('/api/optimizer/rollback/:revisionId', async (req, res) => {
+    try {
+      const sessionToken = extractBearerToken(req);
+      const outcome = await rollbackToRevision(req.params.revisionId, sessionToken);
+      res.json(outcome);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      res.status(400).json({ error: msg });
+    }
+  });
+
+  app.post('/api/optimizer/reset', async (req, res) => {
+    try {
+      const sessionToken = extractBearerToken(req);
+      const outcome = await resetOptimizerToBaseline(sessionToken);
+      res.json(outcome);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       res.status(500).json({ error: msg });

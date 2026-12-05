@@ -1,4 +1,5 @@
 import type { PipelineConfig, SourceFetchResult, TopicItem } from '../../shared/types';
+import { readSelfOptimizationState } from '../optimizer/selfOptimizeStore';
 import { annotateAndRankTopics, normalizeTopicKey } from './dedup';
 import { parseRssOrAtomFeed } from './rssParser';
 import { logEvent, readState, writeState } from './storage';
@@ -201,19 +202,19 @@ async function fetchRssFeeds(
 export async function fetchAllContentSources(
   overrideConfig?: PipelineConfig
 ): Promise<{ topics: TopicItem[]; result: SourceFetchResult }> {
-  const state = await readState();
+  const [state, optState] = await Promise.all([readState(), readSelfOptimizationState()]);
   const config = overrideConfig ?? state.config;
 
   await logEvent('info', 'sources', `Fetching sources (${config.githubRepos.length} GitHub repos, HN API, ${config.rssFeeds.length} RSS feeds)`);
 
   const [gh, hn, rss] = await Promise.all([
     fetchGitHubReleases(config.githubRepos),
-    fetchHackerNews(config.hnMinScore),
+    fetchHackerNews(optState.genome.hnMinScore || config.hnMinScore),
     fetchRssFeeds(config.rssFeeds),
   ]);
 
   const combined = [...gh.items, ...hn.items, ...rss.items];
-  const rankedTopics = annotateAndRankTopics(combined, state.history);
+  const rankedTopics = annotateAndRankTopics(combined, state.history, Date.now(), optState.genome);
 
   const freshItems = rankedTopics.filter((t) => !t.onCooldown).length;
   const cooldownItems = rankedTopics.length - freshItems;

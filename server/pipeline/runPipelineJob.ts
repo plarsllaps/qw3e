@@ -7,7 +7,10 @@ import type {
   VideoResolution,
   VideoRun,
 } from '../../shared/types';
-import { annotateAndRankTopics, getNextFormat } from './dedup';
+import { selectAdaptiveFormat } from '../optimizer/selfOptimizeLogic';
+import { readSelfOptimizationState } from '../optimizer/selfOptimizeStore';
+import { recordCompletedRunAndMaybeOptimize } from '../optimizer/selfOptimizer';
+import { annotateAndRankTopics } from './dedup';
 import { fetchAllContentSources } from './sources';
 import { generateVideoScript } from './scriptGenerator';
 import { synthesizeVoiceover } from './ttsEngine';
@@ -27,7 +30,7 @@ export async function executeEndToEndPipeline(options: {
   refreshSourcesIfEmpty?: boolean;
   forceRefreshSources?: boolean;
 } = {}): Promise<VideoRun> {
-  let state = await readState();
+  let [state, optState] = await Promise.all([readState(), readSelfOptimizationState()]);
 
   if (options.forceRefreshSources || (options.refreshSourcesIfEmpty !== false && state.topics.length === 0)) {
     await fetchAllContentSources(state.config);
@@ -50,16 +53,18 @@ export async function executeEndToEndPipeline(options: {
     throw new Error('Unable to fetch any programming topics from configured sources.');
   }
 
-  const chosenFormat = options.format ?? getNextFormat(state.runs.map((r) => r.format));
+  const genome = optState.genome;
+  const chosenFormat =
+    options.format ?? selectAdaptiveFormat(state.runs.map((r) => r.format), genome.formatWeights);
   const chosenProvider = options.ttsProvider ?? state.config.defaultTtsProvider;
-  const chosenVoice = options.ttsVoice ?? state.config.defaultTtsVoice;
+  const chosenVoice = options.ttsVoice ?? genome.preferredVoice ?? state.config.defaultTtsVoice;
   const chosenRes = options.resolution ?? state.config.defaultResolution;
 
   const runId = `run-${Date.now()}-${crypto.randomBytes(3).toString('hex')}`;
   const outDir = getRunOutputDir(runId);
 
   const related = freshTopics.filter((t) => t.id !== selectedTopic.id).slice(0, 3);
-  const script = await generateVideoScript(selectedTopic, chosenFormat, related);
+  const script = await generateVideoScript(selectedTopic, chosenFormat, related, genome);
 
   const { wavPath, durationSec, actualProvider } = await synthesizeVoiceover({
     text: script.fullNarration,
@@ -75,6 +80,7 @@ export async function executeEndToEndPipeline(options: {
     audioDurationSec: durationSec,
     resolution: chosenRes,
     outputDir: outDir,
+    genome,
   });
 
   const completedRun: VideoRun = {
@@ -110,7 +116,7 @@ export async function executeEndToEndPipeline(options: {
     ),
   ].slice(0, 200);
 
-  const nextTopics = annotateAndRankTopics(latestState.topics, nextHistory);
+  const nextTopics = annotateAndRankTopics(latestState.topics, nextHistory, Date.now(), genome);
 
   await writeState({
     ...latestState,
@@ -120,5 +126,6 @@ export async function executeEndToEndPipeline(options: {
   });
 
   await logEvent('info', 'system', `Completed dual-format pipeline run "${completedRun.script.title}"`);
+  await recordCompletedRunAndMaybeOptimize('auto_worker');
   return completedRun;
 }

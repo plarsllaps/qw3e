@@ -24,46 +24,53 @@ test('normalizeQuotaLedger resets daily usage on Pacific Time midnight rollover'
   assert.equal(getPacificDateString(afterMidnightPt), '2026-12-05');
 
   const ledger = recordQuotaUsage(
-    { datePt: '2026-12-04', usedUnits: 3200, entries: [] },
+    { datePt: '2026-12-04', uploadsUsed: 4, usedUnits: 25, entries: [] },
     'videos.insert',
     'Uploaded landscape video',
     beforeMidnightPt
   );
-  assert.equal(ledger.usedUnits, 4800);
+  assert.equal(ledger.uploadsUsed, 5);
+  // videos.insert uses the dedicated upload allocation, not the 10,000 general quota pool
+  assert.equal(ledger.usedUnits, 25);
 
   const rolled = normalizeQuotaLedger(ledger, afterMidnightPt);
   assert.equal(rolled.datePt, '2026-12-05');
+  assert.equal(rolled.uploadsUsed, 0);
   assert.equal(rolled.usedUnits, 0);
   assert.equal(rolled.entries.length, 0);
 });
 
-test('canAffordQuota enforces safety reserve for videos.insert (1600 units)', () => {
+test('canAffordQuota enforces dedicated daily videos.insert allocation separately from general pool', () => {
   const now = new Date('2026-12-04T18:00:00Z'); // 10:00 PT
   const settings = {
     ...DEFAULT_YOUTUBE_SETTINGS,
+    dailyUploadLimit: 100,
     dailyQuotaLimit: 10_000,
-    safetyReserveUnits: 400, // upload cap = 9600 => max 6 uploads
+    safetyReserveUnits: 400,
   };
 
-  let ledger: PersistedQuotaLedger = { datePt: '2026-12-04', usedUnits: 0, entries: [] };
-  for (let i = 0; i < 6; i++) {
+  let ledger: PersistedQuotaLedger = { datePt: '2026-12-04', uploadsUsed: 0, usedUnits: 0, entries: [] };
+  for (let i = 0; i < 100; i++) {
     const check = canAffordQuota(ledger, settings, 'videos.insert', now);
     assert.equal(check.allowed, true);
     ledger = recordQuotaUsage(ledger, 'videos.insert', `Upload ${i + 1}`, now);
   }
 
-  assert.equal(ledger.usedUnits, 9600);
-  const seventhUpload = canAffordQuota(ledger, settings, 'videos.insert', now);
-  assert.equal(seventhUpload.allowed, false);
-  assert.match(seventhUpload.reason ?? '', /quota guard reached/i);
+  assert.equal(ledger.uploadsUsed, 100);
+  assert.equal(ledger.usedUnits, 0);
 
-  // Small metadata read still fits within the 400-unit safety reserve
+  const upload101 = canAffordQuota(ledger, settings, 'videos.insert', now);
+  assert.equal(upload101.allowed, false);
+  assert.match(upload101.reason ?? '', /videos\.insert upload cap reached/i);
+
+  // General 10,000-unit metadata/analytics pool remains completely untouched
   const readCheck = canAffordQuota(ledger, settings, 'channels.list', now);
   assert.equal(readCheck.allowed, true);
 
   const state = buildQuotaState(ledger, settings, now);
+  assert.equal(state.uploadsUsedToday, 100);
   assert.equal(state.uploadsRemainingToday, 0);
-  assert.equal(state.remainingUnits, 400);
+  assert.equal(state.remainingUnits, 10_000);
 });
 
 test('computeUploadRetryBackoffMs grows exponentially and caps at 60m', () => {

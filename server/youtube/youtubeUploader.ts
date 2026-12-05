@@ -86,7 +86,7 @@ async function uploadMp4ToYouTubeResumable(params: {
     throw new Error(`YouTube resumable init failed (${initRes.status}): ${errText.slice(0, 260)}`);
   }
 
-  // Quota (1600 units) is consumed once YouTube creates the resumable insert session
+  // Consumes 1 call from the dedicated videos.insert daily allocation (100/day default)
   await params.onSessionInitiated();
 
   const uploadUri = initRes.headers.get('location');
